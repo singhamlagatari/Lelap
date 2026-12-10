@@ -111,13 +111,39 @@ final class PowerModel: ObservableObject {
     @Published private(set) var status = PowerStatus()
     /// "Open at login": whether this app is one of the user's login items.
     @Published private(set) var opensAtLogin = false
+    /// The chip picked under "Keep display on": a time in minutes, 0 for until the
+    /// user turns it off, or `PowerModel.custom` for `customMinutes`. Remembered across launches.
+    @Published private(set) var keepAwakeChoice: Int = {
+        let saved = UserDefaults.standard.integer(forKey: PowerModel.keepAwakeChoiceKey)
+        // A time that no chip offers any more falls back to ∞.
+        return PowerModel.keepAwakeChoices.contains(saved) ? saved : 0
+    }()
+    /// The time behind the Custom chip, in minutes. Remembered across launches.
+    @Published private(set) var customMinutes = PowerModel.validCustomMinutes(
+        UserDefaults.standard.object(forKey: PowerModel.customMinutesKey) as? Int ?? 60)
+
+    /// The chips under "Keep display on", in order: ∞, 3, 6 and 8 hours, Custom.
+    static let keepAwakeChoices = [0, 3 * 60, 6 * 60, 8 * 60, custom]
+    /// The Custom chip.
+    static let custom = -1
+    private static let keepAwakeChoiceKey = "keepAwakeChoice"
+    private static let customMinutesKey = "keepAwakeCustomMinutes"
 
     /// The `caffeinate -d` child process behind "Keep display on".
     private var caffeinate: Process?
+    /// Turns "Keep display on" off when its time is up.
+    private var keepAwakeTimer: DispatchSourceTimer?
+    private var keepAwakeDeadline: Date?
     private var quitObserver: NSObjectProtocol?
 
     /// On exactly while our caffeinate process runs. There is no separate flag.
     var keepAwake: Bool { caffeinate?.isRunning == true }
+
+    /// How long "Keep display on" lasts, in minutes. 0 means until the user turns it off.
+    var keepAwakeMinutes: Int { keepAwakeChoice == Self.custom ? customMinutes : keepAwakeChoice }
+
+    /// When "Keep display on" turns itself off. `nil` while it is off or has no time limit.
+    var keepAwakeUntil: Date? { keepAwake ? keepAwakeDeadline : nil }
 
     init() {
         refresh()
@@ -158,12 +184,52 @@ final class PowerModel: ObservableObject {
                 DispatchQueue.main.async { self?.objectWillChange.send() }
             }
             if (try? process.run()) != nil { caffeinate = process }
+            resetKeepAwakeTimer()
         } else if !on, keepAwake {
             caffeinate?.terminate()
             caffeinate?.waitUntilExit()
+            resetKeepAwakeTimer()
         }
         // Always re-render, so a switch that could not change snaps back.
         objectWillChange.send()
+    }
+
+    func setKeepAwakeChoice(_ choice: Int) {
+        keepAwakeChoice = choice
+        UserDefaults.standard.set(choice, forKey: Self.keepAwakeChoiceKey)
+        // Already on: the new time counts from now.
+        resetKeepAwakeTimer()
+    }
+
+    func setCustomMinutes(_ minutes: Int) {
+        customMinutes = Self.validCustomMinutes(minutes)
+        UserDefaults.standard.set(customMinutes, forKey: Self.customMinutesKey)
+        // Already on with Custom picked: the new time counts from now.
+        if keepAwakeChoice == Self.custom { resetKeepAwakeTimer() }
+    }
+
+    /// Rounds a custom time to one the Custom pop-ups offer: 0–23 hours plus
+    /// 0–55 minutes in steps of 5, and at least 5 minutes in all.
+    static func validCustomMinutes(_ minutes: Int) -> Int {
+        min(max(minutes / 5 * 5, 5), 23 * 60 + 55)
+    }
+
+    /// Replaces any earlier timer with one that ends "Keep display on" after
+    /// `keepAwakeMinutes`, counted from now. Sets none while it is off or has no time limit.
+    private func resetKeepAwakeTimer() {
+        keepAwakeTimer?.cancel()
+        keepAwakeTimer = nil
+        keepAwakeDeadline = nil
+        guard keepAwake, keepAwakeMinutes > 0 else { return }
+        let seconds = TimeInterval(keepAwakeMinutes * 60)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        // Wall-clock time keeps counting while the Mac sleeps, so a Mac that
+        // wakes after the deadline turns "Keep display on" off right away.
+        timer.schedule(wallDeadline: .now() + seconds)
+        timer.setEventHandler { [weak self] in self?.setKeepAwake(false) }
+        timer.resume()
+        keepAwakeTimer = timer
+        keepAwakeDeadline = Date(timeIntervalSinceNow: seconds)
     }
 
     func restoreDefaults() {
@@ -199,7 +265,8 @@ struct PanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            StatusHeader(status: model.status, keepAwake: model.keepAwake)
+            StatusHeader(status: model.status, keepAwake: model.keepAwake,
+                         keepAwakeUntil: model.keepAwakeUntil)
             Divider()
             VStack(alignment: .leading, spacing: 14) {
                 MinutePicker(title: "On charger", values: [0, 5, 10, 15, 30],
@@ -215,8 +282,12 @@ struct PanelView: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 12) {
-                SwitchRow(title: "Keep display on", detail: "Temporarily, settings unchanged",
-                          isOn: model.keepAwake, onChange: model.setKeepAwake)
+                VStack(alignment: .leading, spacing: 8) {
+                    SwitchRow(title: "Keep display on", detail: "Temporarily, settings unchanged",
+                              isOn: model.keepAwake, onChange: model.setKeepAwake)
+                    DurationPicker(selected: model.keepAwakeChoice, customMinutes: model.customMinutes,
+                                   onSelect: model.setKeepAwakeChoice, onCustomChange: model.setCustomMinutes)
+                }
                 SwitchRow(title: "Prevent all sleep", detail: "Including when the lid is closed",
                           isOn: model.status.sleepDisabled, onChange: model.setSleepDisabled)
                 RestoreButton(hasBattery: model.status.hasBattery, action: model.restoreDefaults)
@@ -237,12 +308,19 @@ struct PanelView: View {
 struct StatusHeader: View {
     let status: PowerStatus
     let keepAwake: Bool
+    /// When "Keep display on" turns itself off. `nil` means when the user turns it off.
+    let keepAwakeUntil: Date?
 
     private var isAwake: Bool { keepAwake || status.currentMinutes == 0 }
 
     private var text: (title: String, detail: String) {
         let source = status.onCharger ? "on charger" : "on battery"
-        if keepAwake { return ("Display stays on", "Until you turn it off") }
+        if keepAwake {
+            guard let until = keepAwakeUntil else { return ("Display stays on", "Until you turn it off") }
+            // Times run up to 23 h 55 min, so the end is today or tomorrow.
+            let time = until.formatted(date: .omitted, time: .shortened)
+            return ("Display stays on", Calendar.current.isDateInToday(until) ? "Until \(time)" : "Until \(time) tomorrow")
+        }
         guard let minutes = status.currentMinutes else {
             return ("Couldn't read display settings", "Open this panel again to retry")
         }
@@ -271,7 +349,7 @@ struct StatusHeader: View {
     }
 }
 
-/// A row of equal-width minute chips. 0 is shown as ∞ ("Never").
+/// Display sleep for one power source, in minutes. 0 is shown as ∞ ("Never").
 struct MinutePicker: View {
     let title: String
     let values: [Int]
@@ -285,21 +363,106 @@ struct MinutePicker: View {
                 Spacer()
                 Text("minutes").font(.system(size: 11)).foregroundStyle(.tertiary)
             }
-            HStack(spacing: 5) {
-                ForEach(values, id: \.self) { chip($0) }
+            ChipRow(values: values, selected: selected,
+                    label: { $0 == 0 ? "∞" : String($0) },
+                    name: { $0 == 0 ? "Never" : $0 == 1 ? "1 minute" : "\($0) minutes" },
+                    onSelect: onSelect)
+        }
+    }
+}
+
+/// How long "Keep display on" lasts: ∞ (until turned off), whole hours, or
+/// Custom, which shows its time below the chips.
+struct DurationPicker: View {
+    /// One of `PowerModel.keepAwakeChoices`.
+    let selected: Int
+    let customMinutes: Int
+    let onSelect: (Int) -> Void
+    let onCustomChange: (Int) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ChipRow(values: PowerModel.keepAwakeChoices, selected: selected,
+                    label: {
+                        switch $0 {
+                        case 0: return "∞"
+                        case PowerModel.custom: return "Custom"
+                        default: return "\($0 / 60)h"
+                        }
+                    },
+                    name: {
+                        switch $0 {
+                        case 0: return "Until you turn it off"
+                        case PowerModel.custom: return "Custom time"
+                        default: return "For \($0 / 60) hours"
+                        }
+                    },
+                    onSelect: onSelect)
+            if selected == PowerModel.custom {
+                CustomTimeRow(minutes: customMinutes, onChange: onCustomChange)
             }
         }
     }
+}
 
-    private func chip(_ minutes: Int) -> some View {
-        let isSelected = minutes == selected
-        let name = minutes == 0 ? "Never" : minutes == 1 ? "1 minute" : "\(minutes) minutes"
+/// The Custom time as two pop-ups: 0–23 hours and 0–55 minutes in steps of 5.
+struct CustomTimeRow: View {
+    let minutes: Int
+    let onChange: (Int) -> Void
+
+    private var hours: Int { minutes / 60 }
+    private var rest: Int { minutes % 60 }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("Keep on for").font(.system(size: 12)).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            // 0 h with 0 min is no time at all, so each pop-up leaves out 0
+            // while the other one shows 0.
+            Picker("Hours", selection: Binding(get: { hours }, set: { onChange($0 * 60 + rest) })) {
+                ForEach(rest == 0 ? 1...23 : 0...23, id: \.self) { Text("\($0) h").tag($0) }
+            }
+            .fixedSize()
+            Picker("Minutes", selection: Binding(get: { rest }, set: { onChange(hours * 60 + $0) })) {
+                ForEach(Array(stride(from: hours == 0 ? 5 : 0, to: 60, by: 5)), id: \.self) {
+                    Text("\($0) min").tag($0)
+                }
+            }
+            .fixedSize()
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .controlSize(.small)
+    }
+}
+
+/// A row of equal-width chips. Tapping the selected chip does nothing.
+struct ChipRow: View {
+    let values: [Int]
+    let selected: Int?
+    /// The short text on a chip.
+    let label: (Int) -> String
+    /// The full name, for the tooltip and VoiceOver.
+    let name: (Int) -> String
+    let onSelect: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(values, id: \.self) { chip($0) }
+        }
+    }
+
+    private func chip(_ value: Int) -> some View {
+        let isSelected = value == selected
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         return Button {
-            if !isSelected { onSelect(minutes) }
+            if !isSelected { onSelect(value) }
         } label: {
-            Text(minutes == 0 ? "∞" : String(minutes))
+            Text(label(value))
                 .font(.system(size: 12, weight: isSelected ? .semibold : .regular).monospacedDigit())
+                // "Custom" nearly fills a chip: shrink a little rather than cut it off.
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .foregroundStyle(isSelected ? Color(nsColor: .windowBackgroundColor) : Color.primary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 26)
@@ -307,8 +470,8 @@ struct MinutePicker: View {
                 .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .help(name)
-        .accessibilityLabel(name)
+        .help(name(value))
+        .accessibilityLabel(name(value))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
